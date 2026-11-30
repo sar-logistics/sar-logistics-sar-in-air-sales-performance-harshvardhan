@@ -495,6 +495,26 @@ async function getDrillRows(db, entity, metric, month, lobsParam) {
       JOB_COLLECTIONS.map(c => db.collection(c).find({}).toArray().then(r => ({ collName: c, rows: r })))
     );
 
+    // ISO Tank tradelane = same as Sea: Shipment No -> tradelane from the SRR Sea tabs
+    // (Export: Discharge Country; Import: Loading Country, else its Loading Port)
+    const _isoSrrTg = { EXPORT: {}, IMPORT: {} };
+    try {
+      const [_srrSeaExp, _srrSeaImp] = await Promise.all([
+        db.collection("srr_sea_export").find({}, { projection: { _id: 0, "Shipment No": 1, "Discharge Country": 1 } }).toArray(),
+        db.collection("srr_sea_import").find({}, { projection: { _id: 0, "Shipment No": 1, "Loading Country": 1, "Loading Port": 1 } }).toArray(),
+      ]);
+      for (const r of _srrSeaExp) {
+        const s = String(r["Shipment No"] || "").trim(), c = String(r["Discharge Country"] || "").trim();
+        if (s && c) _isoSrrTg.EXPORT[s] = countryNameToTradelane(c) || c;
+      }
+      for (const r of _srrSeaImp) {
+        const s = String(r["Shipment No"] || "").trim(); if (!s) continue;
+        const c = String(r["Loading Country"] || "").trim();
+        const tg = c ? (countryNameToTradelane(c) || c) : portToInfo(String(r["Loading Port"] || "").trim()).tradelane;
+        if (tg) _isoSrrTg.IMPORT[s] = tg;
+      }
+    } catch (e) { console.error("ISO SRR tradelane map failed:", e && e.message); }
+
     const allRows = [];
     for (const { collName, rows } of allResults) {
       for (const job of rows) {
@@ -553,10 +573,17 @@ async function getDrillRows(db, entity, metric, month, lobsParam) {
             if (!_tg && _portVal) _tg = cityToTradelane(_portVal);
           }
         } else if (cls.kind === "ISOTANK") {
-          const _raw = cls.direction === "EXPORT"
-            ? (String(job["Consignee Country"] || job["Destination Country"] || "").trim())
-            : (String(job["Shipper Country"]   || job["Origin Port Country"] || "").trim());
-          _tg = countryNameToTradelane(_raw) || _raw;
+          // Same as Sea (30-Nov-2026): ISO shipments are listed in the SRR Sea tabs, so the
+          // country is SRR Discharge Country (Export) / Loading Country (Import). Not in SRR ->
+          // the port country on the job (Destination / Origin Port Country), never Shipper /
+          // Consignee Country (that is where the party sits, not where the cargo moves).
+          const _isoTg = _isoSrrTg[cls.direction === "EXPORT" ? "EXPORT" : "IMPORT"][String(job["Shipment No"] || "").trim()];
+          if (_isoTg) {
+            _tg = _isoTg;
+          } else {
+            const _raw = String(job[cls.direction === "EXPORT" ? "Destination Country" : "Origin Port Country"] || "").trim();
+            _tg = countryNameToTradelane(_raw) || _raw;
+          }
         }
 
         allRows.push({
@@ -1792,9 +1819,11 @@ async function computeTradelaneAggregate(db, dateFrom, dateTo) {
         // Import: foreign country = Shipper Country (origin)
         // Export: Consignee Country or Destination Country (foreign destination)
         // Import: Shipper Country or Origin Port Country (foreign origin)
+        // Port country first (same idea as Sea's SRR Loading/Discharge Country) - Shipper /
+        // Consignee Country is where the party sits, not where the cargo moves (30-Nov-2026)
         const rawCountry = cfg.dir === "Export"
-          ? (String(job["Consignee Country"] || job["Destination Country"] || "").trim())
-          : (String(job["Shipper Country"]   || job["Origin Port Country"] || "").trim());
+          ? (String(job["Destination Country"] || job["Consignee Country"] || "").trim())
+          : (String(job["Origin Port Country"] || job["Shipper Country"]   || "").trim());
 
         if (!rawCountry || rawCountry.toLowerCase() === "india") {
           // Try Trade Lane field as last resort
