@@ -1685,7 +1685,26 @@ Object.values(TRADELANE_MAP).forEach(function(e) {
 });
 function countryNameToTradelane(name) {
   if (!name) return "";
-  return _countryToTradelane[String(name).toLowerCase().trim()] || "";
+  const _extra = {
+    "korea, republic of": "Asia",
+    "tanzania, united republic of": "Africa",
+    "congo, the democratic republic": "Africa",
+    "congo, the democratic republic of the": "Africa",
+    "brunei darussalam": "Asia",
+    "aruba": "LATAM",
+    "czech republic": "Europe",
+    "dominican republic": "LATAM",
+    "hong kong": "Asia",
+    "viet nam": "Asia",
+    "macao": "Asia",
+    "iran, islamic republic of": "Middle East",
+    "taiwan, province of china": "Asia",
+    "myanmar": "Asia",
+    "bolivia, plurinational state of": "LATAM",
+    "venezuela, bolivarian republic of": "LATAM",
+    "lao people's democratic republic": "Asia",
+  };
+  return _countryToTradelane[String(name).toLowerCase().trim()] || _extra[String(name).toLowerCase().trim()] || "";
 }
 
 async function getTradelaneAggregate(db, force, dateFrom, dateTo, cacheKey) {
