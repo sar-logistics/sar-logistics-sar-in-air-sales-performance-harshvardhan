@@ -6231,7 +6231,8 @@ function _arAdd(agg, r){
 function _arModel(){
   var q = (state.arSearch || '').toLowerCase().trim();
   var rows = _arVisibleRows();
-  if (q) rows = rows.filter(function(r){ return (r.c || '').toLowerCase().indexOf(q) > -1; });
+  // forgiving search (case, spaces, dots, dashes ignored; several words in any order)
+  if (q) rows = rows.filter(function(r){ return window.fpMatch ? window.fpMatch(r.c, q) : (r.c || '').toLowerCase().indexOf(q) > -1; });
   var grand = _arEmptyAgg(), zones = {}, custSet = {};
   rows.forEach(function(r){
     _arAdd(grand, r);
@@ -6246,7 +6247,7 @@ function _arModel(){
   // Average DSO: zone / Grand Total cover every customer with invoices (paid ones too);
   // a customer row shows its own when it's listed
   var dsoRows = _arVisibleRows(arDso || []);
-  if (q) dsoRows = dsoRows.filter(function(r){ return (r.c || '').toLowerCase().indexOf(q) > -1; });
+  if (q) dsoRows = dsoRows.filter(function(r){ return window.fpMatch ? window.fpMatch(r.c, q) : (r.c || '').toLowerCase().indexOf(q) > -1; });
   dsoRows.forEach(function(r){
     grand.dsoN += r.n; grand.dsoD += r.days;
     var Z = zones[r.z];
@@ -6277,7 +6278,25 @@ function _arModel(){
     });
     return Z;
   });
-  return { grand:grand, zones:zoneList, customers:Object.keys(custSet).length, rowCount:rows.length };
+  // Due only / KPI card filter: only the customers that have that amount are listed; their zones and the
+  // table's total row add up what is listed ("Total shown"). The KPI cards keep the full figures (base).
+  var base = grand, nCust = Object.keys(custSet).length, nRows = rows.length;
+  var chip = state.arChip;
+  if (chip === 'due' || chip === 'nd' || chip === 'oa') {
+    var keep = chip === 'due' ? function(C){ return _arOverdue(C.agg) >= 1; } : function(C){ return (C.agg[chip] || 0) >= 1; };
+    grand = _arEmptyAgg(); nCust = 0;
+    zoneList = zoneList.map(function(Z){
+      var list = Z.custList.filter(keep);
+      if (!list.length) return null;
+      var a = _arEmptyAgg();
+      list.forEach(function(C){ Object.keys(a).forEach(function(k){ a[k] += C.agg[k] || 0; }); });
+      Object.keys(grand).forEach(function(k){ grand[k] += a[k]; });
+      nCust += list.length;
+      return Object.assign({}, Z, { custList:list, agg:a });
+    }).filter(Boolean);
+    nRows = nCust;
+  }
+  return { grand:grand, base:base, zones:zoneList, customers:nCust, rowCount:nRows };
 }
 
 function _arFull(v){
@@ -6296,28 +6315,96 @@ function _arDsoTxt(a){
   return '<span title="Average DSO: '+v.toFixed(2)+' days over '+a.dsoN.toLocaleString('en-IN')+' invoices" style="color:'+(d > 0 ? '#A3331C' : '#0F7048')+';">'+d+'</span>';
 }
 // AR page: negatives in brackets, e.g. On Account (₹23.89 Cr.)
-function _arCur(v){ return v < 0 ? '(' + fmtCur(-v) + ')' : fmtCur(v); }
+function _arCur(v){ return _arAmt(v); }   // same format as the table: (₹1.62 Cr), ₹84.4k (04-Dec-2026)
+
+// "Due date" (04-Dec-2026, same as Finance Pendency): pick a later date to see what will be overdue by then,
+// assuming no new payments. Every invoice's overdue days (negative = days left in its credit period) and each
+// open invoice's DSO days move forward by the gap. Screen only - nothing is saved, the data is unchanged.
+var _arAppliedDelta = 0;
+var _AR_ASON_MON = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
+function _arDataDate(){
+  var m = String(arMeta && arMeta.asOn || '').match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/);
+  return m && _AR_ASON_MON[m[2].toLowerCase()] != null ? Date.UTC(+m[3], _AR_ASON_MON[m[2].toLowerCase()], +m[1]) : null;
+}
+function _arAsOnDelta(){
+  var base = _arDataDate(); if (base == null || !state.arAsOn) return 0;
+  var t = Date.parse(state.arAsOn + 'T00:00:00Z'); if (isNaN(t)) return 0;
+  return Math.max(0, Math.round((t - base) / 864e5));
+}
+function _arApplyAsOn(){
+  if (!arRows) return;
+  var delta = _arAsOnDelta(), fresh = arRows.length && arRows[0].od0 === undefined;
+  if (!fresh && delta === _arAppliedDelta) return;
+  var open = {};
+  arRows.forEach(function(r){
+    if (r.od0 === undefined) r.od0 = r.od;
+    r.od = typeof r.od0 === 'number' ? r.od0 + delta : r.od0;
+    if (String(r.txn || '').trim() && r.o >= 1) { var k = [r.c, r.sp, r.z, r.lob, r.gl].join('|'); open[k] = (open[k] || 0) + 1; }
+  });
+  (arDso || []).forEach(function(x){
+    if (x.days0 === undefined) x.days0 = x.days;
+    x.days = x.days0 + delta * (open[[x.c, x.sp, x.z, x.lob, x.gl].join('|')] || 0);
+  });
+  _arAppliedDelta = delta;
+}
+function _arFmtDay(ms){ var d = new Date(ms); return d.getUTCDate() + ' ' + ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()] + ' ' + d.getUTCFullYear(); }
+function _arIso(ms){ return new Date(ms).toISOString().slice(0, 10); }
+function _arAsOnBar(){
+  var base = _arDataDate(); if (base == null) return '';
+  var cur = state.arAsOn || '';
+  return '<div class="ar-ason"><span class="ar-ason-l">Due date</span>'
+    + '<label class="ar-ason-b ar-ason-pick'+(cur ? ' on' : '')+'" title="'+(cur ? 'Showing what is overdue by this date (assuming no new payments). Click to change' : 'Pick a date to see what will be overdue by then')+'"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/></svg>'
+    + (cur ? _arFmtDay(Date.parse(cur + 'T00:00:00Z')) : 'Pick date')
+    + '<input type="date" id="ar-ason-date" min="'+_arIso(base + 864e5)+'" value="'+cur+'"></label>'
+    + (cur ? '<button data-act="arPgAsOn" data-val="" class="ar-ason-clr" title="Clear the date: show all, as synced">✕</button>' : '')
+    + '</div>';
+}
+// default LOBs of this dashboard (Air: Air Export + Import; Ocean: none = all LOBs)
+function _arDefLobs(){ return typeof AR_DEFAULT_LOBS !== 'undefined' ? AR_DEFAULT_LOBS.slice() : []; }
+// "Filtered: … ✕ Clear all" line under the toolbar whenever anything narrows the table
+function _arFilteredLine(){
+  var on = [], role = _arRole(), list = function(a){ return a.length > 2 ? a.length + ' selected' : a.join(', '); };
+  var flob = state.arLobs || [], defL = _arDefLobs();
+  var lobsDefault = flob.length === defL.length && defL.every(function(k){ return flob.indexOf(k) > -1; });
+  if (!lobsDefault) on.push('LOB: ' + (flob.length ? list(flob.map(function(k){ return AR_LOB_LABELS[k] || k; })) : 'All'));
+  if ((state.filterRegions || []).length && role !== 'regional manager') on.push('Region: ' + list(state.filterRegions));
+  if ((state.filterZones || []).length) on.push('Zone: ' + list(state.filterZones));
+  if ((state.filterReps || []).length) on.push('Rep: ' + list(state.filterReps));
+  if (state.arAsOn) on.push('Due date: ' + _arFmtDay(Date.parse(state.arAsOn + 'T00:00:00Z')));
+  var q = (state.arSearch || '').trim();
+  if (q) on.push('Search: “' + q + '”');
+  if (state.arChip === 'due') on.push('Due only');
+  if (state.arChip === 'nd') on.push('Not due only');
+  if (state.arChip === 'oa') on.push('On account only');
+  if ((state.arTypes || []).length) on.push('Document Type: ' + list(state.arTypes));
+  var gl = (state.filterGl || []).slice().sort().join('|'), glDef = AR_DEFAULT_GL.slice().sort().join('|');
+  if (gl !== glDef) on.push('GL Group: ' + ((state.filterGl || []).length ? (state.filterGl || []).length + ' selected' : 'All'));
+  if (!on.length) return '';
+  return '<div class="ar-filtered"><span class="ar-filtered-l">Filtered</span>'
+    + on.map(function(t){ return '<span class="ar-filtered-t">' + esc(t) + '</span>'; }).join('')
+    + '<button data-act="arPgClearAll" class="ar-filtered-x" title="Clear every filter on this page">✕ Clear all</button></div>';
+}
 
 function arPage(){
+  _arApplyAsOn();   // "Due date" projection (no-op when no date is picked)
   if (!arDataReady) {
     if (!arDataLoading && !arDataError) fetchArData(function(){ render(); });
     if (arDataError) {
-      return '<div style="padding:40px 24px;text-align:center;color:#B83A2B;font-size:12px;font-weight:600;">Couldn’t load Accounts Receivable: '+esc(arDataError)
-        +'<div style="margin-top:12px;"><button data-act="arPgRetry" class="btnq" style="border:1.5px solid #D8E1F0;background:#fff;border-radius:999px;padding:6px 14px;font-size:11.5px;font-weight:700;color:#2C4E82;cursor:pointer;">Try again</button></div></div>';
+      return '<div id="ar-root" style="padding:40px 24px;"><div class="ar-state ar-state-err"><b>Couldn’t load Accounts Receivable</b><span>'+esc(arDataError)+'</span>'
+        +'<button data-act="arPgRetry" class="btnq ar-pill">Try again</button></div></div>';
     }
-    return '<div style="display:flex;align-items:center;justify-content:center;height:260px;gap:12px;">'
-      +'<div style="width:18px;height:18px;border:2.5px solid #1D5FCC;border-top-color:transparent;border-radius:50%;animation:spin 0.7s linear infinite;"></div>'
-      +'<div style="font-size:12px;color:#64748B;font-weight:600;">Loading accounts receivable…</div>'
-      +'</div>';
+    return '<div id="ar-root" class="ar-loading" style="padding:16px 24px;"><div class="ar-sk-cards">'+[1,2,3,4].map(function(){ return '<div class="ar-sk-card"><div class="ar-sk" style="width:46%"></div><div class="ar-sk" style="width:64%;height:16px;margin-top:10px"></div></div>'; }).join('')+'</div>'
+      +'<div class="ar-sk-table">'+[70, 92, 56, 84, 64, 78].map(function(w){ return '<div class="ar-sk" style="width:'+w+'%"></div>'; }).join('')+'</div>'
+      +'<div class="ar-sk-note">Loading accounts receivable…</div></div>';
   }
   if (!arRows.length) {
-    return '<div style="padding:60px 24px;text-align:center;color:#6B82A0;font-size:12.5px;font-weight:600;">No receivable data has been pushed yet.</div>';
+    return '<div id="ar-root" style="padding:60px 24px;"><div class="ar-state">No receivable data has been pushed yet.</div></div>';
   }
 
   var M = _arModel();
   window._arLastModel = M;
-  var G = M.grand;
-  var overdue = _arOverdue(G);
+  var G = M.grand, B = M.base || M.grand;   // G = what the table lists, B = full figures for the KPI cards
+  var overdue = _arOverdue(G), bOverdue = _arOverdue(B);
   var C = AR_COLORS;
 
   var css = '<style>'
@@ -6344,8 +6431,11 @@ function arPage(){
 
   // Same KPI card as the other pages
   // Slim KPI strip: label + one-line number + one-line note (full text on hover)
-  function card(label, value, tint, sub, tip){
-    return '<div class="kpi-card" title="'+esc(tip || '')+'" style="position:relative;overflow:hidden;background:rgba(255,255,255,0.72);border:1px solid #E3EAF4;border-radius:12px;padding:8px 12px 7px;min-width:0;">'
+  function card(label, value, tint, sub, tip, chipKey){
+    var click = chipKey !== undefined ? ' data-act="arPgChip" data-val="'+chipKey+'" role="button" tabindex="0"' : '';
+    var on = chipKey && state.arChip === chipKey;
+    if (chipKey) tip = (tip || '') + (on ? ' · click again to show everyone' : ' · click to list only these customers');
+    return '<div class="kpi-card'+(chipKey !== undefined ? ' ar-kpi-click' : '')+(on ? ' on' : '')+'"'+click+' title="'+esc(tip || '')+'" style="--tint:'+tint+';position:relative;overflow:hidden;background:rgba(255,255,255,0.72);border:1px solid #E3EAF4;border-radius:12px;padding:8px 12px 7px;min-width:0;">'
       +'<div style="position:absolute;top:0;left:0;right:0;height:3px;background:'+tint+';"></div>'
       +'<div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0;">'
       +  '<div style="font-size:8.5px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;color:#5B7298;white-space:nowrap;">'+label+'</div>'
@@ -6356,32 +6446,38 @@ function arPage(){
   }
   // Net Outstanding takes Total Outstanding's place (same as the table's first number column)
   // 4 across on a normal screen; 2 × 2 when narrow so numbers never get cut off
-  var kpis = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:6px;margin-bottom:10px;">'
-    + card('Net Outstanding', _arCur(G.total - G.oa), '#0D7C6B', G.inv.toLocaleString('en-IN')+' invoices', 'Outstanding due + not due − on account')
-    + card('Overdue', fmtCur(overdue), '#D9534F', G.total ? Math.round(overdue / G.total * 100)+'% of outstanding' : '', 'Sum of all ageing slabs')
-    + card('Not Due', fmtCur(G.nd), '#15875A', 'within credit days', 'Invoices still within their credit days')
-    + card('On Account', _arCur(-G.oa), '#946312', 'not yet adjusted', 'Received but not matched to an invoice (lines with no Transaction No.)')
+  var kpis = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:14px;">'
+    + card('Net Outstanding', _arAmt(B.total - B.oa), '#0D7C6B', B.inv.toLocaleString('en-IN')+' invoices', 'Outstanding due + not due − on account', '')
+    + card('Overdue', _arAmt(bOverdue), '#D9534F', B.total ? Math.round(bOverdue / B.total * 100)+'% of outstanding' : '', 'Sum of all ageing slabs', 'due')
+    + card('Not Due', _arAmt(B.nd), '#15875A', 'within credit days', 'Invoices still within their credit days', 'nd')
+    + card('On Account', _arAmt(-B.oa), '#946312', 'not yet adjusted', 'Received but not matched to an invoice (lines with no Transaction No.)', 'oa')
     + '</div>';
 
   var allOpen = M.zones.length > 0 && M.zones.every(function(Z){ return _arZoneIsOpen(Z.name, M); });
   // One toolbar row: title + as-on date | search · GL Group · Expand all · slabs (admin, icon)
   var pill = 'border:1.5px solid #D8E1F0;background:#fff;border-radius:999px;font-size:11.5px;font-weight:700;color:#2C4E82;cursor:pointer;white-space:nowrap;';
-  var header = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">'
+  var header = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">'
     +'<div style="display:flex;align-items:baseline;gap:8px;white-space:nowrap;">'
     +  '<div style="font-size:15px;font-weight:800;color:#15233B;letter-spacing:-0.01em;">Accounts Receivable</div>'
     +  (arMeta && arMeta.asOn ? '<div style="font-size:11px;font-weight:700;color:#2C4E82;">as on '+esc(arMeta.asOn)+'</div>' : '')
     +'</div>'
     +'<div style="flex:1;"></div>'
-    +'<div style="display:flex;align-items:center;gap:6px;background:#fff;border:1.5px solid #D8E1F0;border-radius:999px;padding:6px 12px;width:210px;min-width:130px;flex-shrink:1;">'
-      +'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#8A9AB5" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>'
-      +'<input type="text" id="ar-search" placeholder="Search customer…" value="'+esc(state.arSearch || '')+'" style="border:none;background:transparent;outline:none;font-size:12.5px;color:#15233B;width:100%;"/>'
+    + _arAsOnBar()
     +'</div>'
+    // second row (as on the Finance Pendency AR page): search · Due only | Document Type · GL Group · slabs · Expand all
+    +'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">'
+    +'<div class="ar-search-box" style="display:flex;align-items:center;gap:6px;background:#fff;border:1.5px solid #D8E1F0;border-radius:999px;padding:0 12px;width:260px;min-width:150px;flex-shrink:1;">'
+      +'<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#8A9AB5" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>'
+      +'<input type="text" id="ar-search" placeholder="Search customer…" value="'+esc(state.arSearch || '')+'" autocomplete="off" style="border:none;background:transparent;outline:none;font-size:12.5px;color:#15233B;width:100%;"/>'
+    +'</div>'
+    +'<button data-act="arPgChip" data-val="due" class="btnq ar-chip'+(state.arChip === 'due' ? ' on' : '')+'" title="List only customers with overdue invoices">'+(state.arChip === 'due' ? '✓ ' : '')+'Due only</button>'
+    +'<div style="flex:1;"></div>'
     + _arTypeDropdown()
     + _arGlDropdown()
     +(_arCanEditBuckets() ? '<button data-act="arPgBucketOpen" class="btnq" title="Ageing slabs — set the overdue day buckets for everyone" style="'+pill+'width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;">'
       +'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>' : '')
     +'<button data-act="arPgExpandAll" data-val="'+(allOpen ? '0' : '1')+'" class="btnq" style="'+pill+'padding:7px 13px;">'+(allOpen ? 'Collapse all' : 'Expand all')+'</button>'
-    +'</div>';
+    +'</div>' + _arFilteredLine();
 
   var cols = [
     { key:'name',  label:'Customer', left:true },
@@ -6402,7 +6498,7 @@ function arPage(){
     // Ageing slabs fold away behind a toggle; Outstanding Due always shows their sum
     + (_arSlabsOpen()
         ? '<th colspan="'+AR_BUCKETS.length+'" style="'+thBase+'top:0;height:26px;text-align:center;background:linear-gradient(90deg,'+C[AR_BUCKETS[0].key].bg+','+C[AR_BUCKETS[AR_BUCKETS.length - 1].key].bg+');color:'+C[AR_BUCKETS[AR_BUCKETS.length - 1].key].fg+';border-bottom:1px solid #F0C9C3;letter-spacing:0.08em;text-transform:uppercase;font-size:9.5px;">'
-          + 'Overdue · days past due date <span data-act="arPgSlabsToggle" class="ar-slab-tg" style="margin-left:8px;">◂ Hide</span></th>'
+          + '<div class="ar-band"><span data-act="arPgSlabsToggle" class="ar-slab-tg" title="Hide the ageing slab columns">◂ Hide</span><span>Overdue · days past due date</span></div></th>'
           + '<th style="'+thBase+'top:0;height:26px;background:#F1F5FB;border-bottom:1px solid #E3EAF4;"></th>'
         : '<th style="'+thBase+'top:0;height:26px;text-align:right;background:#F1F5FB;border-bottom:1px solid #E3EAF4;">'
           + '<span data-act="arPgSlabsToggle" class="ar-slab-tg" title="Show the '+AR_BUCKETS.length+' ageing slab columns">Ageing ▸</span></th>')
@@ -6416,7 +6512,7 @@ function arPage(){
       }).join('')
     + '</tr>'
     // Grand Total stays visible while scrolling
-    + '<tr>' + '<th class="ar-corner" style="'+thBase+'top:62px;height:38px;text-align:left;background:#E4ECF8;color:#0D2B5E;font-size:12.5px;border-bottom:1px solid #C9D6E8;">Grand Total <span style="font-weight:600;color:#6B82A0;font-size:11px;">· '+M.customers.toLocaleString('en-IN')+' customers</span></th>'
+    + '<tr>' + '<th class="ar-corner" style="'+thBase+'top:62px;height:38px;text-align:left;background:#E4ECF8;color:#0D2B5E;font-size:12.5px;border-bottom:1px solid #C9D6E8;">'+(state.arChip ? 'Total shown' : 'Grand Total')+' <span style="font-weight:600;color:#6B82A0;font-size:11px;">· '+M.customers.toLocaleString('en-IN')+' customers</span></th>'
     + _arCells(G, 'th', 'position:sticky;z-index:3;top:62px;height:38px;padding:0 9px;box-sizing:border-box;white-space:nowrap;font-family:\'DM Mono\',monospace;font-size:12px;background:#E4ECF8;border-bottom:1px solid #C9D6E8;font-weight:700;')
     + '<th style="'+thBase+'top:62px;height:38px;background:#E4ECF8;border-bottom:1px solid #C9D6E8;'+AR_GROUP_SEP+'"></th>'
     + '<th style="'+thBase+'top:62px;height:38px;background:#E4ECF8;border-bottom:1px solid #C9D6E8;text-align:right;font-family:\'DM Mono\',monospace;font-size:12px;color:#0D2B5E;">'+_arDsoTxt(G)+'</th></tr>'
@@ -6451,11 +6547,14 @@ function arPage(){
   window._arCustIndex = custIndex;
 
   var table = M.rowCount
-    ? '<div id="ar-table-scroll" style="flex:1;min-height:0;background:#fff;border:1px solid #E3EAF4;border-radius:14px;overflow:auto;box-shadow:0 1px 2px rgba(13,43,94,0.05);">'
+    ? '<div id="ar-table-scroll" style="flex:0 1 auto;min-height:0;background:#fff;border:1px solid #E3EAF4;border-radius:14px;overflow:auto;box-shadow:0 1px 2px rgba(13,43,94,0.05);">'
       + '<table style="width:100%;border-collapse:separate;border-spacing:0;">'+head+body+'</table></div>'
-    : '<div style="flex:1;display:flex;align-items:center;justify-content:center;color:#8A9AB5;font-size:12.5px;font-weight:600;background:#fff;border:1px solid #E3EAF4;border-radius:14px;">No outstanding for the current filters'+(state.arSearch ? ' and search' : '')+'.</div>';
+    : '<div style="flex:1;display:flex;align-items:center;justify-content:center;background:#fff;border:1px solid #E3EAF4;border-radius:14px;"><div class="ar-state">'
+      + (state.arChip === 'due' ? 'No overdue customers for these filters.' : state.arChip === 'nd' ? 'No customers with amounts still within credit days for these filters.'
+        : state.arChip === 'oa' ? 'No customers with unadjusted on-account money for these filters.' : 'No outstanding for the current filters' + (state.arSearch ? ' and search' : '') + '.')
+      + '</div></div>';
 
-  return css + '<div style="height:100%;display:flex;flex-direction:column;padding:14px 6px 4px;box-sizing:border-box;">' + header + kpis + table + '</div>' + _arBucketModal();
+  return css + '<div id="ar-root" style="height:100%;display:flex;flex-direction:column;padding:16px 24px 18px;box-sizing:border-box;">' + header + kpis + table + '</div>' + _arBucketModal();
 }
 
 // GL Group Name filter on the page header (state.filterGl; empty = all)
@@ -6538,7 +6637,7 @@ function _arTopSearch(inp){
   var box = inp.parentElement.nextElementSibling;
   box.querySelectorAll('.ar-top-row').forEach(function(r){
     var all = r.getAttribute('data-act') === 'arPgTopAll';
-    r.style.display = all ? (q ? 'none' : 'flex') : (!q || (r.getAttribute('data-search') || '').indexOf(q) > -1 ? 'flex' : 'none');
+    r.style.display = all ? (q ? 'none' : 'flex') : (!q || (window.fpMatch ? window.fpMatch(r.getAttribute('data-search') || '', q) : (r.getAttribute('data-search') || '').indexOf(q) > -1) ? 'flex' : 'none');
   });
 }
 function _arTopFilters(){
@@ -6757,7 +6856,7 @@ function _arColTitle(col){
 function _arDrillBase(){
   var dr = state.arDrill;
   if (!dr) return [];
-  return _arVisibleRows().filter(function(r){ return r.z === dr.zone && (!dr.customer || r.c === dr.customer) && _arInCol(r, dr.col); })
+  return _arVisibleRows().filter(function(r){ return r.z === dr.zone && (!dr.customer || r.c === dr.customer) && (!dr.only || dr.only.indexOf(r.c) > -1) && _arInCol(r, dr.col); })
     .sort(function(a, b){
       return (dr.customer ? 0 : String(a.c).localeCompare(String(b.c))) || (b.o > 0) - (a.o > 0) || (b.od || 0) - (a.od || 0);
     });
@@ -6969,7 +7068,7 @@ function _arDrillLobSummary(rows){
   // Otherwise a LOB with only paid invoices still gets its row for the Average DSO.
   var narrowed = !!dr.col || _arDrillFilterCount() > 0;
   _arVisibleRows(arDso || []).forEach(function(x){
-    if (x.z !== dr.zone || (!isZone && x.c !== dr.customer)) return;
+    if (x.z !== dr.zone || (!isZone && x.c !== dr.customer) || (dr.only && dr.only.indexOf(x.c) === -1)) return;
     if (narrowed && !byLob[x.lob || '']) return;
     var a = lobAgg(x.lob || ''); a.dsoN += x.n; a.dsoD += x.days; tot.dsoN += x.n; tot.dsoD += x.days;
   });
@@ -7130,8 +7229,10 @@ function arDrillDrawer(){
   if (arMeta && arMeta.asOn) sub.push('as on ' + esc(arMeta.asOn));
   if (view === 'inv') requestAnimationFrame(_arFreezeDrill);
 
-  return '<div data-act="arPgDrillClose" style="position:fixed;inset:0;background:rgba(13,43,94,0.28);z-index:900;"></div>'
-    + '<div data-stop="1" style="position:fixed;top:0;right:0;bottom:0;width:min(1440px,96vw);background:#F7F9FC;z-index:901;box-shadow:-12px 0 40px rgba(13,43,94,0.18);display:flex;flex-direction:column;">'
+  if (!dr._t0) dr._t0 = Date.now();
+  var _since = Math.min(Date.now() - dr._t0, 400);   // the fade plays once per open, not on every filter / sort redraw
+  return '<div data-act="arPgDrillClose" class="ard-ov" style="position:fixed;inset:0;background:rgba(13,43,94,0.28);z-index:980;animation-delay:-'+_since+'ms;"></div>'
+    + '<div id="ar-drill" data-stop="1" class="ard-win" style="position:fixed;top:28px;left:50%;transform:translateX(-50%);width:calc(100vw - 40px);max-width:1440px;max-height:calc(100vh - 56px);height:calc(100vh - 56px);background:#F7F9FC;z-index:981;border-radius:16px;overflow:hidden;box-shadow:0 24px 60px rgba(13,43,94,0.28);display:flex;flex-direction:column;animation-delay:-'+_since+'ms;">'
     +   '<div style="padding:18px 22px 14px;background:#FFFFFF;border-bottom:1px solid #E3EAF4;">'
     // wraps on narrow screens: the buttons drop below the name instead of squeezing it
     +     '<div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;">'
@@ -7260,21 +7361,58 @@ function _arRerenderMain(keepSearchFocus){
   if (inner2 && innerTop) inner2.scrollTop = innerTop;
   if (keepSearchFocus) {
     var inp = document.getElementById('ar-search');
-    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    if (inp) { var c = window._arSearchCaret || [inp.value.length, inp.value.length];
+      inp.focus(); inp.setSelectionRange(Math.min(c[0], inp.value.length), Math.min(c[1], inp.value.length)); }
   }
 }
 var _arSearchTimer = null;
 document.addEventListener('input', function(ev){
   if (!ev.target || ev.target.id !== 'ar-search') return;
   state.arSearch = ev.target.value;
+  window._arSearchCaret = [ev.target.selectionStart, ev.target.selectionEnd];
   clearTimeout(_arSearchTimer);
-  _arSearchTimer = setTimeout(function(){ _arRerenderMain(true); }, 250);
+  _arSearchTimer = setTimeout(function(){ var a = document.activeElement; if (a && a.id === 'ar-search') window._arSearchCaret = [a.selectionStart, a.selectionEnd]; _arRerenderMain(true); }, 250);
 }, true);
+// "Pick date": the dashboard's own calendar on a click anywhere on the button
+document.addEventListener('click', function(ev){
+  var b = ev.target && ev.target.closest && ev.target.closest('.ar-ason-pick'); if (!b) return;
+  var inp = b.querySelector('input[type="date"]'); if (!inp) return;
+  ev.preventDefault();
+  if (window.fpCal) { window.fpCal.open(inp, b); return; }
+  try { if (typeof inp.showPicker === 'function') inp.showPicker(); else inp.focus(); } catch (e) { inp.focus(); }
+}, true);
+document.addEventListener('change', function(ev){
+  if (!ev.target || ev.target.id !== 'ar-ason-date') return;
+  state.arAsOn = ev.target.value || ''; render();
+});
+// Esc closes the open menu first, then the drill-down's column menu, then the drill-down, then the slab editor
+document.addEventListener('keydown', function(ev){
+  if (ev.key !== 'Escape' || state.page !== 'ar') return;
+  if (state.arTopOpen || state.arGlOpen) { state.arTopOpen = null; state.arGlOpen = false; render(); ev.preventDefault(); return; }
+  if (state.arDrill && state.arDrill.menu) { state.arDrill.menu = null; state.arDrill.q = ''; _arDrillRerender(); ev.preventDefault(); return; }
+  if (state.arDrill) { state.arDrill = null; render(); ev.preventDefault(); return; }
+  if (state.arBucketEdit && !state.arBucketEdit.saving) { state.arBucketEdit = null; _arRerenderMain(false); ev.preventDefault(); }
+});
+// KPI cards work from the keyboard too
+document.addEventListener('keydown', function(ev){
+  var kc = ev.target && ev.target.closest && ev.target.closest('#ar-root .ar-kpi-click');
+  if (kc && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); kc.click(); }
+});
 
 // Click actions for this page (called from the main click handler)
 function arHandleAct(act, el){
   var v = el.getAttribute('data-val');
-  if (act === 'arPgZone') {
+  if (act === 'arPgAsOn') {
+    state.arAsOn = v || ''; render();
+  } else if (act === 'arPgChip') {
+    state.arChip = v && state.arChip !== v ? v : ''; _arRerenderMain(false);
+  } else if (act === 'arPgClearAll') {
+    state.arAsOn = ''; state.arSearch = ''; state.arChip = ''; state.arTypes = [];
+    state.filterGl = AR_DEFAULT_GL.slice(); state.arLobs = _arDefLobs();
+    state.filterReps = []; state.filterZones = []; state._regionExpandedZones = false;
+    if (_arRole() !== 'regional manager') state.filterRegions = [];
+    state.arTopOpen = null; state.arGlOpen = false; render();
+  } else if (act === 'arPgZone') {
     if (!state.arZoneOpen) state.arZoneOpen = {};
     state.arZoneOpen[v] = !_arZoneIsOpen(v, window._arLastModel);
     _arRerenderMain(false);
@@ -7287,7 +7425,12 @@ function arHandleAct(act, el){
     state.arSort = cur.key === v ? { key:v, dir:-cur.dir } : { key:v, dir:(v === 'name' ? 1 : -1) };
     _arRerenderMain(false);
   } else if (act === 'arPgZoneDrill') {
-    state.arDrill = { zone:v, customer:null, col:el.getAttribute('data-col') || '' }; render();
+    state.arDrill = { zone:v, customer:null, col:el.getAttribute('data-col') || '' };
+    if (state.arChip) {   // Due only / card filter on: the zone's drill-down lists the same customers as the table
+      var _zm = ((window._arLastModel || {}).zones || []).filter(function(Z){ return Z.name === v; })[0];
+      if (_zm) state.arDrill.only = _zm.custList.map(function(C){ return C.name; });
+    }
+    render();
   } else if (act === 'arPgCust') {
     var c = (window._arCustIndex || [])[+v];
     if (c) { state.arDrill = { zone:c.zone, customer:c.customer, col:el.getAttribute('data-col') || '' }; render(); }
@@ -7369,6 +7512,7 @@ function arHandleAct(act, el){
   } else if (act === 'arPgTopReset') {
     state.arLobs = AR_DEFAULT_LOBS.slice(); state.filterReps = []; state.filterZones = []; state._regionExpandedZones = false;
     if (_arRole() !== 'regional manager') state.filterRegions = [];
+    state.arAsOn = '';   // the top Clear also clears the Due date
     state.arTopOpen = null; render();
   } else if (act === 'arPgGlAll') {
     state.filterGl = []; _arRerenderMain(false);
@@ -10708,6 +10852,19 @@ document.addEventListener('click', function(ev){
   }
 
   var act=el.getAttribute('data-act');
+  if((act==='arPgTopClose' || act==='arPgGlClose') && typeof ev.clientX==='number'){
+    // the click-catcher closes the open menu, then the click goes on to the dropdown underneath (04-Dec-2026)
+    el.style.pointerEvents = 'none';
+    var _under = document.elementFromPoint(ev.clientX, ev.clientY), _nx = _under && _under.closest && _under.closest('[data-act]');
+    var _nAct = _nx && _nx.getAttribute('data-act');
+    arHandleAct(act, el);
+    if (_nAct === 'arPgTopToggle' || _nAct === 'arPgGlToggle') {
+      var _nVal = _nx.getAttribute('data-val');
+      var _fresh = _nVal != null ? document.querySelector('[data-act="' + _nAct + '"][data-val="' + _nVal + '"]') : document.querySelector('[data-act="' + _nAct + '"]');
+      if (_fresh) arHandleAct(_nAct, _fresh);
+    }
+    ev.stopPropagation(); ev.preventDefault(); return;
+  }
   if(act && act.indexOf('arPg')===0 && arHandleAct(act, el)){ ev.stopPropagation(); ev.preventDefault(); return; }
   if(act==='page'){
     ev.stopPropagation(); ev.preventDefault();
@@ -11748,6 +11905,158 @@ window.addEventListener('load', function() {
   s.src = hubOrigin + '/widget.js';
   s.setAttribute('data-hub-origin', hubOrigin);
   document.body.appendChild(s);
+})();
+</script>
+<style id="ar-port-v1">
+/* Accounts Receivable: same controls and behaviour as the Finance Pendency AR page (04-Dec-2026). AR page only. */
+/* the page area scrolls on the AR page (Ocean's page switch cleared it, so the bottom of the table was cut off) */
+#main-slot:has(> #ar-root){overflow-y:auto!important}
+#ar-root .btnq,#ar-root .ar-search-box,[data-act="arPgTopToggle"],[data-act="arPgGlToggle"],#ar-root .ar-ason{height:32px;box-sizing:border-box}
+#ar-root .btnq,[data-act="arPgTopToggle"],[data-act="arPgGlToggle"]{display:inline-flex;align-items:center;transition:border-color .15s,background .15s,box-shadow .15s}
+#ar-root .btnq:hover,[data-act="arPgTopToggle"]:hover,[data-act="arPgGlToggle"]:hover{border-color:#6488D6!important}
+#ar-root .ar-search-box:focus-within{border-color:#6488D6!important;box-shadow:0 0 0 3px rgba(59,91,219,.12)}
+#ar-root button:focus-visible,#ar-drill button:focus-visible,[data-act="arPgTopToggle"]:focus-visible,#ar-root .ar-kpi-click:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(59,91,219,.25)}
+#ar-root .ar-pill{border:1.5px solid #D8E1F0;background:#fff;border-radius:999px;padding:0 14px;font-size:11.5px;font-weight:700;color:#2C4E82;cursor:pointer}
+#ar-root .ar-chip{border:1.5px solid #D8E1F0;background:#fff;border-radius:999px;padding:0 13px;font-size:11.5px;font-weight:700;color:#2C4E82;cursor:pointer;white-space:nowrap;flex-shrink:0}
+#ar-root .ar-chip.on{background:#3B5BDB;border-color:#3B5BDB!important;color:#fff}
+/* Due date */
+#ar-root .ar-ason{display:flex;align-items:center;gap:4px;background:#fff;border:1.5px solid #D8E1F0;border-radius:999px;padding:3px;flex-shrink:0}
+#ar-root .ar-ason-l{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#5F7290;padding:0 6px 0 8px}
+#ar-root .ar-ason-b{position:relative;display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;border-radius:999px;padding:4px 10px;font-size:11.5px;font-weight:600;color:#2C4E82;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
+#ar-root .ar-ason-b:hover{background:#EEF3FB}
+#ar-root .ar-ason-b.on{background:#1D4E73;color:#fff}
+#ar-root .ar-ason-pick input{position:absolute;left:0;bottom:0;width:100%;height:100%;opacity:0;pointer-events:none}
+#ar-root .ar-ason-clr{border:0;background:transparent;color:#5F7290;font-size:13px;font-weight:700;cursor:pointer;padding:3px 8px;border-radius:999px}
+#ar-root .ar-ason-clr:hover{background:#FDECEC;color:#B83A2B}
+/* Filtered line */
+#ar-root .ar-filtered{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:-2px 0 12px;font-size:11px;color:#5B7298}
+#ar-root .ar-filtered-l{font-weight:800;letter-spacing:.04em;text-transform:uppercase;font-size:9.5px;color:#5F7290}
+#ar-root .ar-filtered-t{background:#EEF3FF;color:#2C4E82;border-radius:999px;padding:2px 9px;font-weight:700;white-space:nowrap}
+#ar-root .ar-filtered-x{background:none;border:none;color:#1D5FCC;font-weight:800;font-size:11px;cursor:pointer;padding:2px 4px;border-radius:999px}
+#ar-root .ar-filtered-x:hover{text-decoration:underline}
+/* KPI cards as filters */
+#ar-root .ar-kpi-click{cursor:pointer;transition:box-shadow .15s,border-color .15s,transform .15s}
+#ar-root .ar-kpi-click:hover{border-color:#B7C8EA!important;box-shadow:0 4px 14px rgba(13,43,94,0.10);transform:translateY(-1px)}
+#ar-root .ar-kpi-click.on{border-color:var(--tint)!important;box-shadow:0 0 0 2px var(--tint) inset,0 4px 14px rgba(13,43,94,0.10);background:#fff!important}
+/* Ageing band: Hide sits next to its title */
+#ar-root .ar-band{display:flex;align-items:center;gap:10px;justify-content:flex-start;padding-left:2px}
+/* drill-down window: soft fade + rise once per open; LOB total row stays in view */
+@keyframes ardOvIn{from{opacity:0}to{opacity:1}}
+@keyframes ardWinIn{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translateX(-50%)}}
+.ard-ov{animation:ardOvIn .22s ease both}
+.ard-win{animation:ardWinIn .26s cubic-bezier(.22,1,.36,1) both}
+#ard-lob tfoot td,#ard-lob tfoot th{position:sticky;bottom:0;z-index:2;box-shadow:0 -1px 0 #C9D6E8}
+@media (prefers-reduced-motion:reduce){.ard-ov,.ard-win{animation:none}}
+/* loading / empty / error */
+@keyframes arSk{0%{background-position:100% 0}100%{background-position:-100% 0}}
+#ar-root .ar-sk{height:11px;border-radius:6px;background:linear-gradient(90deg,#EEF2F7 0%,#DCE5F0 40%,#EEF2F7 80%);background-size:300% 100%;animation:arSk 1.3s ease-in-out infinite}
+#ar-root .ar-sk-cards{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px}
+#ar-root .ar-sk-card{background:rgba(255,255,255,.72);border:1px solid #E3EAF4;border-radius:12px;padding:12px}
+#ar-root .ar-sk-table{display:flex;flex-direction:column;gap:14px;background:#fff;border:1px solid #E3EAF4;border-radius:14px;padding:20px 18px}
+#ar-root .ar-sk-note{text-align:center;margin-top:12px;font-size:11.5px;font-weight:600;color:#5F7290}
+#ar-root .ar-state{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:30px 18px;font-size:12.5px;font-weight:600;color:#5F7290;line-height:1.45}
+#ar-root .ar-state::before{content:"i";display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:999px;background:#EEF3FF;color:#3B5BDB;font:800 15px/1 Georgia,serif}
+#ar-root .ar-state-err{color:#7A2E22}
+#ar-root .ar-state-err::before{content:"!";background:#FDECEC;color:#B83A2B;font-family:inherit}
+#ar-root .ar-state b{color:#15233B;font-size:13px}
+#ar-root .ar-state .ar-pill{height:32px;margin-top:4px}
+/* calendar */
+.fp-cal{position:fixed;z-index:9999;width:252px;background:#fff;border-radius:12px;padding:10px 10px 8px;box-shadow:0 12px 36px rgba(13,43,94,0.2),0 0 0 1px rgba(13,43,94,0.07);font-family:inherit}
+.fp-cal-h{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.fp-cal-t{font-size:12.5px;font-weight:800;color:#15233B}
+.fp-cal-nav{width:26px;height:26px;border-radius:999px;border:1.5px solid #D8E1F0;background:#fff;color:#2C4E82;cursor:pointer;font-weight:800;line-height:1}
+.fp-cal-nav:hover{background:#F5F8FE}
+.fp-cal-g{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
+.fp-cal-w{font-size:9.5px;font-weight:800;color:#5F7290;text-align:center;padding:3px 0}
+.fp-cal-d{height:30px;border:0;background:none;border-radius:999px;font-size:11.5px;font-weight:600;color:#15233B;cursor:pointer;font-family:inherit}
+.fp-cal-d:hover{background:#F2F6FD}
+.fp-cal-d.out{color:#C4CEDD}.fp-cal-d.today{box-shadow:inset 0 0 0 1.5px #B7C8EA}
+.fp-cal-d.on{background:#1D5FCC;color:#fff}
+.fp-cal-d:disabled{color:#D5DCE6;cursor:default;background:none}
+.fp-cal-f{display:flex;justify-content:space-between;margin-top:6px;padding-top:6px;border-top:1px solid #EEF2F8}
+.fp-cal-f button{border:0;background:none;color:#1D5FCC;font-size:11px;font-weight:800;cursor:pointer;padding:4px 6px;font-family:inherit}
+/* tooltips (AR page and its drill-down) */
+.fp-tip{position:fixed;z-index:10050;max-width:280px;padding:6px 10px;border-radius:10px;background:#15233B;color:#fff;font:600 11.5px/1.35 Inter,system-ui,sans-serif;box-shadow:0 8px 24px -6px rgba(13,43,94,.45);pointer-events:none;opacity:0;transform:translateY(3px);transition:opacity .14s ease,transform .14s ease;white-space:normal}
+.fp-tip.on{opacity:1;transform:none}
+</style>
+<script>
+// Forgiving match for the AR search boxes: case, spaces, dots and dashes ignored; several words, any order
+window.fpMatch = window.fpMatch || function(hay, q){
+  var sq = function(t){ return String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ''); };
+  var words = String(q || '').toLowerCase().trim().split(/\s+/).map(sq).filter(Boolean);
+  if (!words.length) return true;
+  var h = sq(hay);
+  return words.every(function(w){ return h.indexOf(w) > -1; });
+};
+// The dashboard's own calendar (used by the AR "Pick date" only)
+(function(){
+  var box = null, inp = null, view = null;
+  var MON = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  function iso(d){ return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
+  function parse(v){ var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || ''); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; }
+  function close(){ if (box) { box.remove(); box = null; inp = null; } }
+  function set(v){
+    var el = inp; close();
+    if (!el || el.value === v) return;
+    el.value = v;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function draw(){
+    var y = view.getFullYear(), m = view.getMonth(), first = new Date(y, m, 1), start = new Date(y, m, 1 - ((first.getDay() + 6) % 7));
+    var cur = inp.value, today = iso(new Date()), min = inp.min || '', max = inp.max || '';
+    var h = '<div class="fp-cal-h"><button class="fp-cal-nav" data-n="-1" aria-label="Previous month">‹</button><span class="fp-cal-t">' + MON[m] + ' ' + y + '</span><button class="fp-cal-nav" data-n="1" aria-label="Next month">›</button></div><div class="fp-cal-g">';
+    ['Mo','Tu','We','Th','Fr','Sa','Su'].forEach(function(w){ h += '<span class="fp-cal-w">' + w + '</span>'; });
+    for (var i = 0; i < 42; i++) {
+      var d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i), v = iso(d);
+      var off = (min && v < min) || (max && v > max);
+      h += '<button class="fp-cal-d' + (d.getMonth() !== m ? ' out' : '') + (v === today ? ' today' : '') + (v === cur ? ' on' : '') + '" data-v="' + v + '"' + (off ? ' disabled' : '') + '>' + d.getDate() + '</button>';
+    }
+    var tOff = (min && today < min) || (max && today > max);
+    h += '</div><div class="fp-cal-f"><button data-clear="1">Clear</button>' + (tOff ? '' : '<button data-v="' + today + '">Today</button>') + '</div>';
+    box.innerHTML = h;
+  }
+  window.fpCal = window.fpCal || { open: function(input, anchor){
+    close(); inp = input; view = parse(input.value) || parse(input.min) || new Date(); view.setDate(1);
+    box = document.createElement('div'); box.className = 'fp-cal'; box.setAttribute('role', 'dialog');
+    document.body.appendChild(box); draw();
+    var r = (anchor || input).getBoundingClientRect(), h = box.offsetHeight;
+    box.style.top = (window.innerHeight - r.bottom < h + 12 && r.top > h + 12 ? r.top - h - 6 : r.bottom + 6) + 'px';
+    box.style.left = Math.max(8, Math.min(r.left, window.innerWidth - box.offsetWidth - 8)) + 'px';
+    box.addEventListener('mousedown', function(e){
+      e.preventDefault(); e.stopPropagation();
+      var t = e.target.closest('button'); if (!t || t.disabled) return;
+      if (t.dataset.n) { view.setMonth(view.getMonth() + +t.dataset.n); draw(); }
+      else if (t.dataset.clear) set('');
+      else if (t.dataset.v) set(t.dataset.v);
+    });
+  }, close: close };
+  document.addEventListener('mousedown', function(e){ if (box && !box.contains(e.target)) close(); }, true);
+  document.addEventListener('keydown', function(e){ if (box && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } }, true);
+  window.addEventListener('resize', close);
+})();
+// One tooltip style for hover hints on the AR page and its drill-down (other pages keep theirs)
+(function(){
+  var tip = null, cur = null, timer = null;
+  function el(){ if (!tip) { tip = document.createElement('div'); tip.className = 'fp-tip'; document.body.appendChild(tip); } return tip; }
+  function hide(){ clearTimeout(timer); if (tip) tip.classList.remove('on'); if (cur && cur.dataset.fpTip != null && !cur.hasAttribute('title')) cur.setAttribute('title', cur.dataset.fpTip); cur = null; }
+  function show(t, text){
+    var d = el(); d.textContent = text; d.style.left = '0px'; d.style.top = '0px'; d.classList.remove('on');
+    var r = t.getBoundingClientRect(), w = d.offsetWidth, h = d.offsetHeight, vw = innerWidth;
+    var top = r.top - h - 8; if (top < 6) top = r.bottom + 8;
+    d.style.left = Math.max(6, Math.min(vw - w - 6, r.left + r.width / 2 - w / 2)) + 'px'; d.style.top = top + 'px';
+    requestAnimationFrame(function(){ d.classList.add('on'); });
+  }
+  document.addEventListener('mouseover', function(e){
+    var t = e.target && e.target.closest ? e.target.closest('[title]') : null;
+    if (!t || t === cur || !t.closest('#ar-root, #ar-drill')) return;
+    var text = t.getAttribute('title'); if (!text) return;
+    hide(); cur = t; t.dataset.fpTip = text; t.removeAttribute('title');
+    timer = setTimeout(function(){ if (cur === t) show(t, text); }, 350);
+  }, true);
+  document.addEventListener('mouseout', function(e){ if (cur && !cur.contains(e.relatedTarget)) hide(); }, true);
+  ['mousedown', 'wheel', 'keydown'].forEach(function(ev){ document.addEventListener(ev, hide, true); });
+  window.addEventListener('blur', hide);
 })();
 </script>
 </body>
