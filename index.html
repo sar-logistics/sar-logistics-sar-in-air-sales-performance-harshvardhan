@@ -620,6 +620,7 @@ var repsRaw  = [];         // filtered view — recomputed every render() based 
 // Regional Manager / Admin / HR / null → [] (no restriction)
 function _getRLSReps() {
   if (!currentUser) return [];
+  if (typeof _syncZoneNames === 'function') _syncZoneNames();
   var role = (currentUser.role || '').toLowerCase().trim();
   if (role === 'sales rep') {
     return [currentUser.name];
@@ -2214,6 +2215,34 @@ var SYNTHETIC_ZONES = ['INAZ08 (Chennai)'];
 // Inverse: zone → [branch names]
 var ZONE_BRANCHES_MAP = {};
 Object.keys(BRANCH_ZONE_MAP).forEach(function(b){ var z=BRANCH_ZONE_MAP[b]; if(!ZONE_BRANCHES_MAP[z]) ZONE_BRANCHES_MAP[z]=[]; ZONE_BRANCHES_MAP[z].push(b); });
+
+// Zone renames (04-Dec-2026): the mapping sheet renamed "INAZ03 (Delhi) - Chiranjit" → "INAZ03 (Delhi)" and
+// "INAZ06 (Ahmedabad) - Rushabh Shah" → "INAZ06 (Ahmedabad)", so the branches above and some users' zones
+// still pointed at the old names and each zone showed twice. Everything is now matched by zone CODE
+// (INAZ03, INAZ06, …): the branches, the signed-in user's zone and any saved zone filter follow
+// whatever name the mapping sheet has for that code.
+function _zoneCode(z){ var m = /^([A-Z]+Z\d+)\b/.exec(String(z || '').trim()); return m ? m[1] : ''; }
+var _zoneSyncKey = null;
+function _syncZoneNames(){
+  var src = repsRawOriginal || [];
+  var byCode = {}, live = {};
+  src.forEach(function(r){ var z = r && r.zone; if (!z || live[z]) return; live[z] = true; var c = _zoneCode(z); if (c && !byCode[c]) byCode[c] = z; });
+  var key = Object.keys(live).sort().join('|') + '#' + (currentUser ? (currentUser._zoneOrig || currentUser.zone || '') : '');
+  if (key === _zoneSyncKey) return;
+  _zoneSyncKey = key;
+  var cur = function(z){ if (!z || live[z] || SYNTHETIC_ZONES.indexOf(z) > -1) return z; var c = _zoneCode(z); return (c && byCode[c]) || z; };
+  Object.keys(BRANCH_ZONE_MAP).forEach(function(b){ BRANCH_ZONE_MAP[b] = cur(BRANCH_ZONE_MAP[b]); });
+  Object.keys(ZONE_BRANCHES_MAP).forEach(function(z){ delete ZONE_BRANCHES_MAP[z]; });
+  Object.keys(BRANCH_ZONE_MAP).forEach(function(b){ var z = BRANCH_ZONE_MAP[b]; (ZONE_BRANCHES_MAP[z] = ZONE_BRANCHES_MAP[z] || []).push(b); });
+  if (currentUser && currentUser.zone) {
+    if (!currentUser._zoneOrig) currentUser._zoneOrig = currentUser.zone;
+    currentUser.zone = cur(currentUser._zoneOrig);
+  }
+  if (typeof state !== 'undefined' && state && Array.isArray(state.filterZones)) {
+    var seen = {};
+    state.filterZones = state.filterZones.map(cur).filter(function(z){ if (seen[z]) return false; seen[z] = true; return true; });
+  }
+}
 
 function getZones(){
   var seen = {}, zones = [];
@@ -9105,6 +9134,7 @@ function scheduleRender() {
 }
 
 function render(){
+  if (typeof _syncZoneNames === 'function') _syncZoneNames();
   // Keep the LOB filter inside this dashboard's LOBs (a saved or emptied
   // selection never turns into "every LOB", which would bring Sea/ISO in)
   if (state.filterLobs) {
