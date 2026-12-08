@@ -2569,7 +2569,7 @@ function navItem(label, active, svg, actType, actVal, disabled){
 function crmNavItem(){
   var em = (currentUser && currentUser.email ? String(currentUser.email) : '').toLowerCase().trim();
   var href = crmBase() + '/login?sso=1' + (em ? '&email=' + encodeURIComponent(em) : '');
-  var slot = '<span aria-hidden="true" style="width:18px;height:18px;flex-shrink:0;"></span>';
+  var slot = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex-shrink:0"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/></svg>';
   var go = '<span class="crm-go-ic"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M8 7h9v9"/></svg></span>';
   return '<a href="'+href+'" target="_blank" rel="noopener noreferrer" aria-label="SAR CRM (opens in a new tab)" class="navlink crm-go" style="display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:7px;font-size:12px;color:rgba(255,255,255,0.6);font-weight:500;">'+slot+'SAR CRM'+go+'</a>';
 }
